@@ -5,7 +5,7 @@ import { BridgeError, type BridgeSnapshot, type ServerBridge, type BackgroundSna
 import type { Admission, NativeHost, NativeMessage, NativeSession } from "../src/native.ts";
 import { executionPolicy, nativeHost } from "../src/native.ts";
 import type { RuntimeOwner } from "../src/ownership.ts";
-import { ToolSchemas, RPCSchemas, PublicResultSchema, POLICY } from "../src/contracts.ts";
+import { ToolSchemas, RPCSchemas, PublicResultSchema, POLICY, compactToolResultSchema, type Operation } from "../src/contracts.ts";
 import { RuntimeOptionsSchema } from "../src/options.ts";
 import { registerTools } from "../src/tools.ts";
 import { registerRPC, GoalsRPC } from "../src/rpc.ts";
@@ -299,10 +299,10 @@ describe("native facade and policy", () => {
       name: string; description: string; input?: unknown; output?: unknown;
       options?: Record<string, unknown>; execute: (input: unknown, context: unknown) => Promise<unknown>;
     };
-    const capture = async (compact?: boolean) => {
+    const capture = async (options?: { compactToolDescriptions?: boolean }) => {
       const tools: Registered[] = [];
       const ctx = { tool: { transform: async (callback: (editor: unknown) => void) => callback({ namespace() {}, add(tool: Registered) { tools.push(tool); } }) } } as unknown as Plugin.Context;
-      await registerTools(ctx, f.runtime, compact);
+      await registerTools(ctx, f.runtime, options);
       return tools;
     };
     try {
@@ -310,7 +310,7 @@ describe("native facade and policy", () => {
       expect(RuntimeOptionsSchema.parse({}).compactToolDescriptions).toBe(false);
       expect(RuntimeOptionsSchema.safeParse({ compactToolDescriptions: "false" }).success).toBe(false);
       const standard = await capture();
-      const compact = await capture(true);
+      const compact = await capture({ compactToolDescriptions: true });
       expect(standard).toHaveLength(Object.keys(ToolSchemas).length);
       expect(compact).toHaveLength(standard.length);
       const policySuffix = " " + POLICY;
@@ -348,6 +348,117 @@ describe("native facade and policy", () => {
       expect(seen).toMatchObject([{ operation: "create", sessionID, agent: "build", signal: context.signal }]);
       const system = await f.runtime.context(sessionID, "build");
       expect(system.startsWith(`${POLICY}\n`)).toBe(true);
+      expect(f.host.promptAttempts).toBe(0);
+      expect(f.host.notices).toHaveLength(0);
+    } finally { await f.runtime.dispose(); }
+  });
+
+  test("compactToolSchemas advertises each operation's narrowed output while the default stays exact", async () => {
+    const f = fixture(false);
+    type Registered = { name: string; input?: unknown; output?: unknown };
+    const capture = async (options?: { compactToolSchemas?: boolean }) => {
+      const tools: Registered[] = [];
+      const ctx = { tool: { transform: async (callback: (editor: unknown) => void) => callback({ namespace() {}, add(tool: Registered) { tools.push(tool); } }) } } as unknown as Plugin.Context;
+      await registerTools(ctx, f.runtime, options);
+      return tools;
+    };
+    try {
+      // The schema flag is opt-in and strictly boolean; the plugin default keeps
+      // the exact shared PublicResultSchema for all twelve tools.
+      expect(RuntimeOptionsSchema.parse({}).compactToolSchemas).toBe(false);
+      expect(RuntimeOptionsSchema.safeParse({ compactToolSchemas: "true" }).success).toBe(false);
+      const standard = await capture();
+      const compact = await capture({ compactToolSchemas: true });
+      expect(compact).toHaveLength(12);
+      expect(compact.map(tool => tool.name)).toEqual(standard.map(tool => tool.name));
+      for (const [index, tool] of compact.entries()) {
+        const operation = tool.name as Operation;
+        // Inputs are untouched; only the advertised output metadata differs.
+        expect(tool.input).toBe(ToolSchemas[operation]);
+        expect(tool.output).toBe(compactToolResultSchema(operation));
+        expect(tool.output).not.toBe(PublicResultSchema);
+        expect(standard[index]!.output).toBe(PublicResultSchema);
+      }
+      // Three advertised cohorts: get, history and every other (summary) operation.
+      expect(new Set(compact.map(tool => tool.output)).size).toBe(3);
+      expect(compactToolResultSchema("get")).not.toBe(compactToolResultSchema("history"));
+      expect(compactToolResultSchema("history")).not.toBe(compactToolResultSchema("create"));
+      expect(compactToolResultSchema("create")).toBe(compactToolResultSchema("resume"));
+    } finally { await f.runtime.dispose(); }
+  });
+
+  test("compactToolSchemas narrows only advertised metadata: excluded shapes fail, runtime data and errors do not change", async () => {
+    const f = fixture(false);
+    type Result = { ok: boolean; current?: { view: string; id: string; revision: number }; history?: unknown[]; error?: { code: string } };
+    type Registered = {
+      name: string; output: { safeParse: (value: unknown) => { success: boolean } };
+      execute: (input: unknown, context: unknown) => Promise<{ output: Result; content: string }>;
+    };
+    const capture = async (options?: { compactToolSchemas?: boolean }) => {
+      const tools: Registered[] = [];
+      const ctx = { tool: { transform: async (callback: (editor: unknown) => void) => callback({ namespace() {}, add(tool: Registered) { tools.push(tool); } }) } } as unknown as Plugin.Context;
+      await registerTools(ctx, f.runtime, options);
+      return tools;
+    };
+    const tool = (tools: Registered[], name: Operation) => tools.find(item => item.name === name)!;
+    try {
+      const standard = await capture();
+      const compact = await capture({ compactToolSchemas: true });
+      const context = { sessionID, agent: "build", signal: new AbortController().signal };
+      const validate = (registered: Registered, result: Result) => {
+        expect(registered.output.safeParse(result).success).toBe(true);
+        // Results stay exact public payloads: the flag changes advertised metadata only.
+        expect(PublicResultSchema.safeParse(result).success).toBe(true);
+      };
+
+      // With no attached goal, `get` still advertises a null current record.
+      const empty = await tool(compact, "get").execute({}, context);
+      expect(empty.output).toMatchObject({ ok: true, current: null });
+      expect(tool(compact, "get").output.safeParse(empty.output).success).toBe(true);
+
+      const created = await tool(compact, "create").execute(input, context);
+      validate(tool(compact, "create"), created.output);
+      expect(JSON.parse(created.content)).toEqual(created.output);
+      expect(created.output).toMatchObject({ ok: true, current: { view: "summary", revision: 1 } });
+      expect(created.output).not.toHaveProperty("history");
+
+      // Read-only operations return the same payload as the default registration.
+      const got = await tool(compact, "get").execute({}, context);
+      validate(tool(compact, "get"), got.output);
+      expect(JSON.parse(got.content)).toEqual(got.output);
+      expect(got.output).toMatchObject({ ok: true, current: { view: "full", id: created.output.current!.id, revision: 1 } });
+      expect(got.output).not.toHaveProperty("history");
+      const baselineGet = await tool(standard, "get").execute({}, context);
+      expect(JSON.parse(baselineGet.content)).toEqual(got.output);
+
+      const history = await tool(compact, "history").execute({}, context);
+      validate(tool(compact, "history"), history.output);
+      expect(JSON.parse(history.content)).toEqual(history.output);
+      expect(history.output).toMatchObject({ ok: true, current: { view: "summary", id: created.output.current!.id } });
+      expect(Array.isArray(history.output.history)).toBe(true);
+      expect(history.output.history!.length).toBeGreaterThan(0);
+      const baselineHistory = await tool(standard, "history").execute({}, context);
+      expect(JSON.parse(baselineHistory.content)).toEqual(history.output);
+
+      // Important excluded shape: the full current record is advertised only by
+      // `get`, and only `history` advertises the lifecycle history array.
+      expect(tool(compact, "create").output.safeParse(got.output).success).toBe(false);
+      expect(tool(compact, "get").output.safeParse(created.output).success).toBe(false);
+      expect(tool(compact, "get").output.safeParse({ ...got.output, history: history.output.history }).success).toBe(false);
+      expect(tool(compact, "history").output.safeParse(got.output).success).toBe(false);
+      // `history` is required in its cohort, not merely allowed when present.
+      const withoutHistory = { ...history.output } as Record<string, unknown>;
+      delete withoutHistory.history;
+      expect(tool(compact, "history").output.safeParse(withoutHistory).success).toBe(false);
+
+      // Errors are unchanged and remain covered by every narrowed output.
+      const stale = await tool(compact, "evidence").execute({
+        goalId: created.output.current!.id, expectedRevision: 99, criterionId: "accept", evidence: { summary: "Unverified" },
+      }, context);
+      expect(stale.output).toMatchObject({ ok: false, error: { code: "stale_revision" } });
+      validate(tool(compact, "evidence"), stale.output);
+      expect(JSON.parse(stale.content)).toEqual(stale.output);
+
       expect(f.host.promptAttempts).toBe(0);
       expect(f.host.notices).toHaveLength(0);
     } finally { await f.runtime.dispose(); }

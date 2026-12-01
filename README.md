@@ -187,6 +187,7 @@ Full option set (`RuntimeOptionsSchema` in `src/options.ts`):
 | `maxCheckpoints` | `20` | Checkpoints retained per goal. |
 | `contextChars` | `6000` | Bound on injected goal context. |
 | `compactToolDescriptions` | `false` | Replace repeated per-tool policy text with a short pointer to the unchanged system policy. |
+| `compactToolSchemas` | `false` | Advertise each operation's existing result shape: `get` full, `history` summary plus history, all others summary. |
 | `goalLimits` / `sessionLimits` | unset | Deprecated ignored compatibility input; never used for execution or new state. |
 
 `compactToolDescriptions` is off by default. When enabled, each of the twelve
@@ -195,6 +196,18 @@ full policy with a one-line pointer to the unchanged system policy; the system
 policy itself is still injected in full. Tool descriptions can affect the
 request prefix. Enable this only in a fresh, isolated configuration; do not
 toggle it for running sessions.
+
+`compactToolSchemas` is off by default and keeps the exact shared
+`PublicResultSchema` on all twelve tools. When enabled, the *advertised* output
+narrows into three cohorts matching what each operation already returns: `get`
+accepts only a full (or null) current goal without `history`; `history` accepts
+only a summary (or null) current goal with `history` required; every other
+operation accepts only a summary (or null) current goal without `history`. The
+full current record is advertised only by `get`. Errors keep their existing
+shape and codes. This changes registered metadata only: runtime responses,
+`content`, inputs, RPC, authorization and the system policy are unchanged, and
+no new results or fields appear. Enable this only in a fresh, isolated
+configuration; do not toggle it for running sessions.
 
 Example automation configuration (merge into the existing plugin entry and
 preserve unrelated settings):
