@@ -16,12 +16,13 @@ const descriptions: Record<Operation, string> = {
   resume: "Explicitly resume a held goal. recover:true REQUESTS same-server reconciliation, not a trusted bypass. During active or background work it returns scheduled/waiting diagnostics without waiting on this tool's own turn; the runtime rechecks later, so do not poll or ask a human to repeat it. Restricted agents and genuine safety holds cannot be bypassed.",
   history: "Read bounded lifecycle history and archive summaries without waking the model.",
 };
-export async function registerTools(ctx: Plugin.Context, runtime: GoalRuntime): Promise<void> {
+export async function registerTools(ctx: Plugin.Context, runtime: GoalRuntime, compactDescriptions = false): Promise<void> {
+  const policy = compactDescriptions ? "Follow the Goals system policy; this tool grants no authority." : POLICY;
   await ctx.tool.transform(editor => {
     editor.namespace({ name: "goals", description: "Agent-first durable goal bookkeeping; never authority to expand the user's task or approve work." });
     for (const operation of Object.keys(ToolSchemas) as Operation[]) {
       editor.add({
-        name: operation, description: descriptions[operation] + " " + POLICY,
+        name: operation, description: descriptions[operation] + " " + policy,
         input: ToolSchemas[operation], output: PublicResultSchema,
         options: { namespace: "goals", codemode: true },
         async execute(input, context) {
