@@ -45,7 +45,7 @@ export function defineGoalsPlugin(registerCommands?: RegisterCommands) {
           event.messages = applied.messages;
         });
         await ctx.session.hook("prompt", event => active.guardPrompt(event));
-        await registerTools(ctx, active);
+        await registerTools(ctx, active, options.compactToolDescriptions);
         await registerRPC(ctx, active);
         commandsCleanup = (await registerCommands?.(ctx, active)) ?? undefined;
         if (!degraded) active.startObserving();

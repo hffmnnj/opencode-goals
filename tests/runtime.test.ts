@@ -6,6 +6,7 @@ import type { Admission, NativeHost, NativeMessage, NativeSession } from "../src
 import { executionPolicy, nativeHost } from "../src/native.ts";
 import type { RuntimeOwner } from "../src/ownership.ts";
 import { ToolSchemas, RPCSchemas, PublicResultSchema, POLICY } from "../src/contracts.ts";
+import { RuntimeOptionsSchema } from "../src/options.ts";
 import { registerTools } from "../src/tools.ts";
 import { registerRPC, GoalsRPC } from "../src/rpc.ts";
 import type { GoalStorage } from "../src/service.ts";
@@ -290,6 +291,66 @@ describe("native facade and policy", () => {
     expect(JSON.parse(afterDispose.content)).toEqual(afterDispose.output);
     expect(f.store.values.size).toBe(writesBeforeDispose);
     expect(f.owner.released).toBe(true);
+  });
+
+  test("compactToolDescriptions shortens repeated policy text without changing tools or system policy", async () => {
+    const f = fixture(false);
+    type Registered = {
+      name: string; description: string; input?: unknown; output?: unknown;
+      options?: Record<string, unknown>; execute: (input: unknown, context: unknown) => Promise<unknown>;
+    };
+    const capture = async (compact?: boolean) => {
+      const tools: Registered[] = [];
+      const ctx = { tool: { transform: async (callback: (editor: unknown) => void) => callback({ namespace() {}, add(tool: Registered) { tools.push(tool); } }) } } as unknown as Plugin.Context;
+      await registerTools(ctx, f.runtime, compact);
+      return tools;
+    };
+    try {
+      // The change is opt-in and strictly boolean; the plugin default keeps full descriptions.
+      expect(RuntimeOptionsSchema.parse({}).compactToolDescriptions).toBe(false);
+      expect(RuntimeOptionsSchema.safeParse({ compactToolDescriptions: "false" }).success).toBe(false);
+      const standard = await capture();
+      const compact = await capture(true);
+      expect(standard).toHaveLength(Object.keys(ToolSchemas).length);
+      expect(compact).toHaveLength(standard.length);
+      const policySuffix = " " + POLICY;
+      for (const [index, tool] of standard.entries()) {
+        expect(tool.description.endsWith(policySuffix)).toBe(true);
+        const operationText = tool.description.slice(0, -policySuffix.length);
+        const shortened = compact[index]!;
+        // Opt-in removes the repeated policy body but preserves each operation's own text.
+        expect(shortened.description.startsWith(operationText)).toBe(true);
+        expect(shortened.description).not.toContain(POLICY);
+        expect(shortened.description.length).toBeLessThan(tool.description.length);
+      }
+      const operationTextLength = standard[0]!.description.length - policySuffix.length;
+      const compactPolicy = compact[0]!.description.slice(operationTextLength + 1);
+      expect(compactPolicy.length).toBeLessThan(POLICY.length / 5);
+      expect(compactPolicy).toMatch(/system policy/i);
+      expect(compactPolicy).toMatch(/no authority/i);
+      expect(compact.every(tool => tool.description.endsWith(compactPolicy))).toBe(true);
+      // Only descriptions differ: names, schemas and registration options are identical.
+      expect(compact.map(tool => tool.name)).toEqual(standard.map(tool => tool.name));
+      expect(compact.every((tool, index) => tool.input === standard[index]!.input && tool.output === standard[index]!.output)).toBe(true);
+      expect(compact.map(tool => tool.options)).toEqual(standard.map(tool => tool.options));
+      // The compact registration still routes through the public call surface,
+      // and rendering the request context still carries the full system policy.
+      const seen: { operation: string; sessionID: string; agent?: unknown; signal?: unknown }[] = [];
+      const originalCall = f.runtime.call.bind(f.runtime);
+      f.runtime.call = (async (operation: Parameters<typeof originalCall>[0], id: string, value: unknown, source?: Parameters<typeof originalCall>[3]) => {
+        seen.push({ operation, sessionID: id, agent: source?.agent, signal: source?.signal });
+        return originalCall(operation, id, value, source);
+      }) as typeof originalCall;
+      const context = { sessionID, agent: "build", signal: new AbortController().signal };
+      const created = await compact.find(tool => tool.name === "create")!.execute(input, context) as { output: { ok: boolean; current?: { revision: number } }; content: string };
+      expect(created.output).toMatchObject({ ok: true, current: { revision: 1 } });
+      expect(JSON.parse(created.content)).toEqual(created.output);
+      expect(seen).toMatchObject([{ operation: "create", sessionID, agent: "build", signal: context.signal }]);
+      const system = await f.runtime.context(sessionID, "build");
+      expect(system.startsWith(`${POLICY}\n`)).toBe(true);
+      expect(f.host.promptAttempts).toBe(0);
+      expect(f.host.notices).toHaveLength(0);
+    } finally { await f.runtime.dispose(); }
   });
 
   test("pinned native Promise DTOs unwrap agent.data, validate permission identity and preserve admission flags", async () => {
