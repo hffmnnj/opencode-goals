@@ -16,11 +16,15 @@ export const RuntimeOptionsSchema = ConfigSchema.extend({
   allowAgents: z.array(z.string().trim().min(1).max(160)).min(1).max(32).default(["build"]),
   contextChars: z.number().int().min(1000).max(16000).default(6000),
   compactToolDescriptions: z.boolean().default(false),
+  compactToolSchemas: z.boolean().default(false),
 }).strict();
 export type RuntimeOptions = z.output<typeof RuntimeOptionsSchema>;
 export type RuntimeOptionsInput = z.input<typeof RuntimeOptionsSchema>;
 
 export function coreOptions(options: RuntimeOptions) {
-  const { api: _api, allowAgents: _agents, contextChars: _chars, compactToolDescriptions: _descriptions, ...core } = options;
+  const {
+    api: _api, allowAgents: _agents, contextChars: _chars,
+    compactToolDescriptions: _descriptions, compactToolSchemas: _schemas, ...core
+  } = options;
   return core;
 }
